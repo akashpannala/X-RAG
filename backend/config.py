@@ -48,6 +48,14 @@ class Settings(BaseSettings):
     jwt_secret: str = "change-me-in-env"
     jwt_expire_min: int = 480
     default_mode_by_group: str = '{"hr": "quick", "eng": "deep", "public": "quick"}'
+    # --- Observability (Langfuse, optional) ---
+    langfuse_enabled: bool = True
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    langfuse_environment: str = "production"
+    # 0 = hash trace content (default), 1 = send query/answer/prompt text.
+    langfuse_log_content: bool = False
 
     @property
     def is_postgres(self) -> bool:

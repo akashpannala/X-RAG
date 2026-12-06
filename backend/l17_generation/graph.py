@@ -20,6 +20,7 @@ from backend.l14_security.nemo import screen_nemo
 from backend.l16_assembly.prompt import assemble
 from backend.l17_generation.llm import get_llm
 from backend.l19_cache import cache as qcache
+from backend.observability import langfuse as lf
 
 _logger = logging.getLogger(__name__)
 
@@ -56,12 +57,15 @@ def transform(s: RAGState) -> dict:
         return {"queries": [s["query"]]}
     from backend.l10_memory.memory import rewrite_with_memory
 
-    q = rewrite_with_memory(s["query"], s.get("user_id"))
-    queries = [q, *multi_query(q), hyde(q), step_back(q)]
-    for step in decompose(q):
-        if step != q and step not in queries:
-            queries.append(step)
-    return {"queries": queries}
+    with lf.stage("rewrite-query", input=lf.query_input(s["query"]),
+                  metadata={"mode": s.get("mode")}) as span:
+        q = rewrite_with_memory(s["query"], s.get("user_id"))
+        queries = [q, *multi_query(q), hyde(q), step_back(q)]
+        for step in decompose(q):
+            if step != q and step not in queries:
+                queries.append(step)
+        lf.update(span, output={"query_count": len(queries)})
+        return {"queries": queries}
 
 
 def retrieve(s: RAGState) -> dict:
@@ -70,35 +74,51 @@ def retrieve(s: RAGState) -> dict:
         return {"hits": []}
     n = 30 if s["mode"] == "quick" else 50
     groups = s.get("groups", [])
-    if s["mode"] == "quick":
-        return {"hits": store.search(s["query"], n, groups_filter(groups))}
-    lists = [store.search(q, n, groups_filter(groups)) for q in s.get("queries", [s["query"]])]
-    lists.append(vector_agent(s["query"], groups, n))
-    lists.append(graph_agent(s["query"], groups, 10))
-    lists.append(sql_agent(s["query"], groups, 5))
-    lists.append(image_agent(s["query"], groups, 5))
-    try:
-        from backend.L06_sparse.bm25 import search as bm25_search
+    with lf.stage("retrieve-context", as_type="retriever",
+                  input=lf.query_input(s["query"]),
+                  metadata={"mode": s["mode"], "result_limit": n,
+                            "acl_groups": groups}) as span:
+        if s["mode"] == "quick":
+            hits = store.search(s["query"], n, groups_filter(groups))
+            lf.update(span, output={"hit_count": len(hits)})
+            return {"hits": hits}
+        lists = [store.search(q, n, groups_filter(groups))
+                 for q in s.get("queries", [s["query"]])]
+        lists.append(vector_agent(s["query"], groups, n))
+        lists.append(graph_agent(s["query"], groups, 10))
+        lists.append(sql_agent(s["query"], groups, 5))
+        lists.append(image_agent(s["query"], groups, 5))
+        try:
+            from backend.L06_sparse.bm25 import search as bm25_search
 
-        lists.append(bm25_search(s["query"], 20, groups))
-    except Exception as e:
-        _logger.warning("BM25 leg failed — continuing without it: %s", e)
-    try:
-        from backend.L06_sparse.splade import search as splade_search
+            lists.append(bm25_search(s["query"], 20, groups))
+        except Exception as e:
+            _logger.warning("BM25 leg failed — continuing without it: %s", e)
+        try:
+            from backend.L06_sparse.splade import search as splade_search
 
-        lists.append(splade_search(s["query"], 20, groups))
-    except Exception as e:
-        _logger.warning("SPLADE leg failed — continuing without it: %s", e)
-    return {"hits": rrf_fuse([l for l in lists if l])[:n]}
+            lists.append(splade_search(s["query"], 20, groups))
+        except Exception as e:
+            _logger.warning("SPLADE leg failed — continuing without it: %s", e)
+        hits = rrf_fuse([leg for leg in lists if leg])[:n]
+        lf.update(span, output={"hit_count": len(hits), "legs": len(lists)})
+        return {"hits": hits}
 
 
 def rerank_step(s: RAGState) -> dict:
     if s.get("blocked"):
         return {}
-    hits = cascade(s["query"], s.get("hits", []), s["mode"])
-    if not confident(hits):
-        return {"hits": [], "blocked": "low retrieval confidence — insufficient context"}
-    return {"hits": hits}
+    with lf.stage("rerank-candidates", input=lf.query_input(s["query"]),
+                  metadata={"mode": s["mode"],
+                            "candidates": len(s.get("hits", []))}) as span:
+        hits = cascade(s["query"], s.get("hits", []), s["mode"])
+        if not confident(hits):
+            reason = "low retrieval confidence — insufficient context"
+            lf.update(span, output={"hit_count": 0, "blocked": True},
+                      level="WARNING", status_message=reason)
+            return {"hits": [], "blocked": reason}
+        lf.update(span, output={"hit_count": len(hits)})
+        return {"hits": hits}
 
 
 def assemble_step(s: RAGState) -> dict:
@@ -123,19 +143,23 @@ def generate(s: RAGState) -> dict:
     """Self-RAG-lite (deep): draft → critique uncited claims → single revision."""
     if s.get("blocked"):
         return {"answer": f"I can't answer that: {s['blocked']}."}
-    llm = get_llm()
-    msg = llm.invoke(s["prompt"])
-    text = msg.content if isinstance(msg.content, str) else str(msg.content)
-    if s.get("mode") == "deep" and s.get("cites"):
-        crit = llm.invoke(
-            "Review this answer against its context. Every factual sentence must cite a "
-            "source by repeating an exact tag from the context like [name#chunk]; "
-            "never [doc#N] or [doc#chunk]. If any factual sentence lacks one, reply "
-            "REVISE: followed by the corrected answer; else reply OK.\nAnswer:\n" + text)
-        ctext = crit.content if isinstance(crit.content, str) else str(crit.content)
-        if ctext.strip().upper().startswith("REVISE:"):
-            text = ctext.strip()[len("REVISE:"):].strip() or text
-    return {"answer": text}
+    with lf.stage("generate-answer", input=lf.prompt_input(s["prompt"]),
+                  metadata={"mode": s.get("mode")}) as span:
+        llm = get_llm()
+        msg = llm.invoke(s["prompt"])
+        text = msg.content if isinstance(msg.content, str) else str(msg.content)
+        if s.get("mode") == "deep" and s.get("cites"):
+            crit = llm.invoke(
+                "Review this answer against its context. Every factual sentence must cite a "
+                "source by repeating an exact tag from the context like [name#chunk]; "
+                "never [doc#N] or [doc#chunk]. If any factual sentence lacks one, reply "
+                "REVISE: followed by the corrected answer; else reply OK.\nAnswer:\n" + text)
+            ctext = crit.content if isinstance(crit.content, str) else str(crit.content)
+            if ctext.strip().upper().startswith("REVISE:"):
+                text = ctext.strip()[len("REVISE:"):].strip() or text
+        lf.update(span, output=lf.answer_output(text, s.get("cites", [])),
+                  metadata={"cites": len(s.get("cites", []))})
+        return {"answer": text}
 
 
 def verify_step(s: RAGState) -> dict:
@@ -144,7 +168,13 @@ def verify_step(s: RAGState) -> dict:
         return {"verification": {"labels": [], "supported_ratio": -1.0}}
     from backend.l18_verification.verify import verify
 
-    return {"verification": verify(s.get("answer", ""), s.get("contexts", []))}
+    with lf.stage("verify-answer", as_type="evaluator",
+                  input={"answer": lf.safe_text(s.get("answer", "")),
+                         "contexts": lf.safe_text(s.get("contexts", []))},
+                  metadata={"mode": s.get("mode")}) as span:
+        result = verify(s.get("answer", ""), s.get("contexts", []))
+        lf.update(span, output=result)
+        return {"verification": result}
 
 
 def _invoke(state: dict) -> dict:

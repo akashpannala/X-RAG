@@ -3,7 +3,7 @@
 | Field | Detail |
 |---|---|
 | **Product** | X-RAG |
-| **Stack (`aws-deploy`)** | API-only: `LLM` (Groq / OpenAI / Anthropic) + `Vector` (pgvector only) + `DB` (Postgres / Supabase) + `Embed` (Jina / Voyage / Cohere) + `Sparse` (BM25S + local SPLADE) + `Graph` (Kuzu) + FastAPI + static UI |
+| **Stack (`aws-deploy`)** | API-only: `LLM` (Groq / OpenAI / Anthropic) + `Vector` (pgvector only) + `DB` (Postgres / Supabase) + `Embed` (Jina / Voyage / Cohere) + `Sparse` (BM25S + local SPLADE) + `Graph` (Kuzu) + FastAPI + static UI + optional Langfuse tracing |
 | **Deploy (`aws-deploy`)** | `container` (Docker Compose `xrag` + Caddy) with remote LLM/embeddings/reranker + Supabase/Postgres pgvector; no Qdrant, SQLite metadata, or local inference fallbacks |
 | **Live** | <https://xrag.duckdns.org> (EC2 · Docker Compose · Caddy) |
 | **Network** | Works offline (local) or online — `.env` decides |
@@ -144,13 +144,19 @@ RERANK_PROVIDER=jina
 RERANK_API_KEY=...
 DB_PROVIDER=supabase
 DB_URL=postgresql://...pooler.supabase.com:5432/postgres?sslmode=require
+
+# Optional observability (blank keys disable tracing)
+LANGFUSE_PUBLIC_KEY=
+LANGFUSE_SECRET_KEY=
+LANGFUSE_BASE_URL=https://jp.cloud.langfuse.com
+LANGFUSE_LOG_CONTENT=0
 ```
 
 ---
 
 ## 8. Verification Status
 
-- [x] Unit/integration suite — `pytest` (81 tests)
+- [x] Unit/integration suite — `pytest` (92 tests)
 - [x] Browser e2e suite — `node frontend/e2e.mjs`
 - [x] Dev-only answer benchmark — 80% pass (8/10), avg 7.74 s, p95 12.80 s → [`data/evaluation.md`](data/evaluation.md)
 - [x] API-only/no-fallback behavior verified (explicit missing-model/rate-limit/DB errors)
@@ -159,3 +165,4 @@ DB_URL=postgresql://...pooler.supabase.com:5432/postgres?sslmode=require
 - [x] Container deployment — Docker Compose (`xrag` + Caddy), pgvector-only, live at <https://xrag.duckdns.org>
 - [x] AWS EC2 + DuckDNS + Let's Encrypt; EBS-backed data/models volumes
 - [x] Supabase IPv4 session pooler verified (direct `db.<ref>.supabase.co` host is IPv6-only)
+- [x] Optional Langfuse tracing verified fail-open without keys; one trace per query/ingest, hashed content by default

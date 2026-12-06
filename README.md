@@ -66,7 +66,8 @@ Everything is deliberately lean: no tracing stack, no separate eval dashboard. A
 - **SPLADE stays local** — no API alternative today, so the deep sparse leg remains a local model on EC2.
 - **Explicit failures** — embedding/LLM/rerank model missing, 429/quota limits, and DB missing/unreachable/pgvector-missing surface as warnings + HTTP errors.
 - **Dev-only benchmark** — 80% pass on the bundled `quantum-free-journals` set (see [Evaluation](#evaluation)).
-- **Tests** — 81 unit/integration tests (`pytest`) plus a browser e2e suite (`frontend/e2e.mjs`).
+- **Tests** — 92 unit/integration tests (`pytest`) plus a browser e2e suite (`frontend/e2e.mjs`).
+- **Observability** — optional Langfuse tracing (LangChain callbacks + RAG spans), fail-open and content-masked by default.
 - **Live AWS deployment** — Docker Compose (`xrag` + Caddy) on EC2, HTTPS at <https://xrag.duckdns.org>.
 
 **Live demo:** <https://xrag.duckdns.org> · [Swagger](https://xrag.duckdns.org/docs) · [Health](https://xrag.duckdns.org/health)
@@ -183,6 +184,9 @@ RERANK_API_KEY=jina_...
 DB_PROVIDER=supabase
 DB_URL=postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
 ```
+
+Optional Langfuse tracing is enabled when `LANGFUSE_PUBLIC_KEY` and
+`LANGFUSE_SECRET_KEY` are set; leave them blank to disable it.
 
 Enable pgvector once in that database: `CREATE EXTENSION IF NOT EXISTS vector;`
 
@@ -316,6 +320,7 @@ NEMO_GUARD=0 .venv/bin/python -m backend.l18_verification.benchmark \
 - **Cache-hit pill:** a repeated (or paraphrased, cosine > 0.96) question shows "Cache Hit". Ingesting or deleting any document clears the cache, so citations never go stale.
 - **Audit trail:** `GET /conversations` (or the `conversations` table) shows who asked what, with which citations — enough to replay any reported bad answer alongside `data/logs/api.log`.
 - **Boot checks:** if the server won't start, the log names the failing provider row (`FAIL Groq key`, `FAIL Postgres`…). Fix the env var, not the code.
+- **Traces:** set the Langfuse keys to get one `xrag-query` trace per chat turn and one `xrag-ingest` trace per upload, with model/token/cost generations plus retrieval/rerank/verification spans. Content is hashed unless `LANGFUSE_LOG_CONTENT=1`; tracing is fail-open and never blocks a query.
 
 ### Deploy on AWS EC2 (API demo)
 
@@ -396,6 +401,17 @@ First build takes 5–10 minutes. Caddy issues the TLS certificate automatically
 ```bash
 sudo docker compose exec xrag sh -c 'touch /app/data/.w /models/.w && rm /app/data/.w /models/.w && echo writable'
 ```
+
+**Boot automatically** — install the included systemd unit once so an EC2 stop/start or reboot brings the stack back without logging in. It waits for `/mnt/xrag` (Nitro can attach the data volume after boot), then runs `docker compose up -d`:
+
+```bash
+sudo install -m 755 deploy/xrag-start.sh /usr/local/bin/xrag-start.sh
+sudo install -m 644 deploy/xrag.service /etc/systemd/system/xrag.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now xrag.service
+```
+
+The unit assumes the repo is at `/home/ubuntu/xrag`; adjust `WorkingDirectory` in `deploy/xrag.service` if yours differs. Check it with `systemctl status xrag`.
 
 **7. Pre-warm** — open `https://xrag-<name>.duckdns.org/`, log in as `LUFFY` / `password`, and ask one deep question. The first deep query downloads the sparse/verification models (hundreds of MB); they persist in the `xrag_models` volume. Set `XRAG_MODELS_DIR=/mnt/xrag/models` to keep them on EBS.
 
@@ -548,6 +564,12 @@ Single source of truth; auto-detected at boot. Template: `.env.example`.
 | `DB_PROVIDER` | `supabase` | `postgres \| supabase` for deployment (`sqlite` only for tests) |
 | `DB_URL` | — | **required** Postgres DSN; also selects pgvector |
 | `DB_PATH` | `data/meta.db` | test-only SQLite path |
+| `LANGFUSE_ENABLED` | `1` | set `0` to force-disable tracing |
+| `LANGFUSE_PUBLIC_KEY` | — | optional; tracing is off when key/secret are blank |
+| `LANGFUSE_SECRET_KEY` | — | optional; keep out of git |
+| `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` | use `https://jp.cloud.langfuse.com` for the Japan region |
+| `LANGFUSE_ENVIRONMENT` | `production` | Langfuse environment label |
+| `LANGFUSE_LOG_CONTENT` | `0` | `0` hashes query/answer/prompt text; `1` sends demo text |
 
 **Storage at boot:** pgvector if `DB_PROVIDER` is `postgres|supabase` and `DB_URL` connects. If the database is missing, unreachable, unauthenticated, or lacks pgvector, the server reports the exact failure and refuses to start. There is no Qdrant/SQLite fallback.
 
@@ -589,7 +611,7 @@ memory rewrite → (deep: query transforms, multi-agent retrieval) → fusion + 
                → budgeted assembly → generation → verification → answer cache
 ```
 
-The layer numbering (`l01`…`l19`) follows ingestion order; the query pipeline borrows from it. Each layer is a small package with one job, and the provider behind it is selected by `.env` — the same code runs fully local or fully hosted. Deployment topology is a configuration concern, not a code concern.
+The layer numbering (`l01`…`l19`) follows ingestion order; the query pipeline borrows from it. Each layer is a small package with one job, and the provider behind it is selected by `.env` — the same code runs fully local or fully hosted. `observability/` is cross-cutting, not a pipeline layer. Deployment topology is a configuration concern, not a code concern.
 
 ### About access control
 
@@ -637,9 +659,9 @@ There are no fallback chains on this branch. A missing model, auth failure, 429/
 
 Three workstreams were considered and cut: offline evaluation (the spec's removed L21), full observability, and heavyweight guardrails. Each was rejected for the same reason — weight disproportionate to the current scope — and each already has a thin slice covering the 80% case.
 
-**Evaluation.** A real eval harness means a golden question set, retrieval metrics (recall@k, MRR), answer metrics (faithfulness, citation precision), and a regression runner someone maintains on every model or prompt change. That is a second product, not a feature. What exists instead: per-answer runtime verification (`l18_verification` — CoVe-lite checks plus an LLM judge pass, surfaced as the "RAG Verified / Partially Grounded" pill with a supported ratio), a dev-only benchmark (`backend/l18_verification/benchmark.py`) that runs a bundled question set through the real pipeline and writes a pass-rate/latency scorecard to `data/evaluation.md`, plus 81 unit/integration tests and a browser suite pinning current behavior. Build the full harness (retrieval recall@k, MRR, a CI regression runner) when answers start changing for reasons nobody can explain — that is the signal the thin slice stopped being enough.
+**Evaluation.** A real eval harness means a golden question set, retrieval metrics (recall@k, MRR), answer metrics (faithfulness, citation precision), and a regression runner someone maintains on every model or prompt change. That is a second product, not a feature. What exists instead: per-answer runtime verification (`l18_verification` — CoVe-lite checks plus an LLM judge pass, surfaced as the "RAG Verified / Partially Grounded" pill with a supported ratio), a dev-only benchmark (`backend/l18_verification/benchmark.py`) that runs a bundled question set through the real pipeline and writes a pass-rate/latency scorecard to `data/evaluation.md`, plus 92 unit/integration tests and a browser suite pinning current behavior. Build the full harness (retrieval recall@k, MRR, a CI regression runner) when answers start changing for reasons nobody can explain — that is the signal the thin slice stopped being enough.
 
-**Observability.** Full tracing (per-request stage timings, token/cost accounting, dashboards, alerting) needs infrastructure that costs more attention than the app it watches at this scale. What exists instead: rotating file logs (`data/logs/api.log`), the `/health` endpoint (provider, vector store, DB in one JSON), the answer cache as a query log, and the `conversations` table (who asked what, when, with which citations — a usable audit trail). When a user reports a bad answer, that trail plus the log is enough to replay it.
+**Observability.** Self-hosted tracing infrastructure (dashboards, alerting, retention management) was cut as disproportionate for this deployment. The thin slice that stayed is optional Langfuse Cloud tracing: one `xrag-query` trace per chat turn, one `xrag-ingest` trace per upload, LangChain callback generations for model/tokens/cost, and manual spans for retrieval, rerank, and verification. It is opt-in (blank keys = no-op), fail-open, and hashes query/answer/prompt content by default; `LANGFUSE_LOG_CONTENT=1` sends demo text. Local rotating logs (`data/logs/api.log`), `/health`, the answer cache, and the `conversations` table remain the audit trail. Resume framing: instrumented a provider-pluggable RAG pipeline with Langfuse using framework callbacks plus custom spans, trace-level metadata, and privacy-safe content masking.
 
 **Guardrails.** Output moderation models, toxicity classifiers, and rate limiters add a network hop and a failure mode to every request. What exists instead: an optional Nemo input rail plus a local prompt-injection screen and a retrieval-confidence gate (`l14_security/injection.py` — weak retrieval refuses to answer rather than hallucinating), PII redaction at ingest (Presidio), pre-search ACL on every path, and JWT auth with server-side user re-checks. The philosophy: refuse loudly at the weakest link (empty context, obvious injection) rather than scoring everything.
 
@@ -669,6 +691,7 @@ backend/
   l17_generation/     Self-RAG/CRAG generation + answer() (remote LLM)
   l18_verification/   LLM-only sentence verification + dev benchmark
   l19_cache/          Postgres/Supabase answer cache (cosine > 0.96) + LRU
+  observability/      optional Langfuse tracing (fail-open, content-masked)
   run.py              boot checks → serve / seed
 frontend/             static UI (index.html, chat.html, app.js, e2e.mjs)
 data/                 uploads, indexes, logs, evaluation artifacts

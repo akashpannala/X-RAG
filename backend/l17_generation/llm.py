@@ -7,12 +7,15 @@ from langchain_core.language_models.chat_models import BaseChatModel
 
 from backend.config import settings
 from backend.errors import ConfigError, LLMError, classify_provider_error
+from backend.observability import langfuse as lf
 
 _LLM = None  # memoized client — get_llm() is the hottest call in the pipeline
 _API_PROVIDERS = ("groq", "openai", "anthropic")
 
 
 def _build(provider: str, model: str, api_key: str) -> BaseChatModel:
+    handler = lf.get_langchain_handler()
+    callbacks = [handler] if handler else []
     try:
         if provider == "groq":
             from langchain_groq import ChatGroq
@@ -22,6 +25,7 @@ def _build(provider: str, model: str, api_key: str) -> BaseChatModel:
                 base_url=settings.llm_base_url or "https://api.groq.com",
                 model=model,
                 temperature=0.2,
+                callbacks=callbacks,
             )
         if provider == "openai":
             from langchain_openai import ChatOpenAI
@@ -31,11 +35,13 @@ def _build(provider: str, model: str, api_key: str) -> BaseChatModel:
                 base_url=settings.llm_base_url or None,
                 model=model,
                 temperature=0.2,
+                callbacks=callbacks,
             )
         if provider == "anthropic":
             from langchain_anthropic import ChatAnthropic
 
-            return ChatAnthropic(api_key=api_key, model=model, temperature=0.2)
+            return ChatAnthropic(api_key=api_key, model=model, temperature=0.2,
+                                 callbacks=callbacks)
     except Exception as e:
         raise classify_provider_error(e, kind="LLM", provider=provider, model=model) from e
     raise ConfigError(

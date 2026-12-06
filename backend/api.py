@@ -1,5 +1,6 @@
 """All routes — /health, /auth/*, /ingest, /query. Swagger at /docs."""
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
@@ -27,6 +28,7 @@ from backend.l14_security.auth import (
     _ph_n,
 )
 from backend.l17_generation.graph import answer
+from backend.observability import langfuse as lf
 
 log = logging.getLogger("xrag.ingest")
 
@@ -57,7 +59,13 @@ class IngestResponse(BaseModel):
     hash: str
 
 
-app = FastAPI(title="X-RAG")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    lf.shutdown()
+
+
+app = FastAPI(title="X-RAG", lifespan=lifespan)
 _origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
@@ -104,8 +112,28 @@ def login(req: LoginRequest):
 @app.post("/ingest", response_model=IngestResponse)
 def ingest(f: UploadFile, allowed_groups: str = "public", enrich: bool = True,
            user: User = Depends(current_user)):
-    from backend.config import settings
     groups = [g.strip() for g in allowed_groups.split(",") if g.strip()]
+    with lf.trace(
+        "xrag-ingest",
+        user_id=str(user.id),
+        session_id=f"user-{user.id}",
+        input={"filename": f.filename, "allowed_groups": groups, "enrich": enrich},
+        metadata={"allowed_groups": groups, "enrich": enrich},
+        tags=["xrag", "aws-deploy", "ingest"],
+    ) as root:
+        try:
+            result = _ingest(f, groups, enrich)
+        except Exception as exc:
+            lf.record_error(root, exc)
+            raise
+        lf.update(root, output={"filename": result.filename, "chunks": result.chunks,
+                                "hash": result.hash},
+                  metadata={"allowed_groups": groups, "enrich": enrich})
+        return result
+
+
+def _ingest(f: UploadFile, groups: list[str], enrich: bool) -> IngestResponse:
+    from backend.config import settings
     dest = Path(settings.upload_dir) / f.filename
     check_supported(dest)
     dest.write_bytes(f.file.read())
@@ -248,17 +276,34 @@ def ingest(f: UploadFile, allowed_groups: str = "public", enrich: bool = True,
 
 @app.post("/query", response_model=QueryResponse)
 def query(req: QueryRequest, user: User = Depends(current_user)):
-    try:
-        text, cites, contexts, mode, hit, verif = answer(
-            req.query, req.top_k, user.groups, req.mode, user.id)
-    except XRAGError as e:
-        log.warning("query failed: %s", e)
-        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
-    except Exception as e:
-        log.exception("query failed")
-        raise HTTPException(status_code=502, detail=f"query provider error: {e}") from e
-    return QueryResponse(answer=text, citations=cites, provider=settings.llm_provider,
-                         mode=mode, cache_hit=hit, verification=verif)
+    with lf.trace(
+        "xrag-query",
+        user_id=str(user.id),
+        session_id=f"user-{user.id}",
+        input=lf.query_input(req.query),
+        metadata={"mode": req.mode, "top_k": req.top_k, "acl_groups": user.groups},
+        tags=["xrag", "aws-deploy", "query"],
+    ) as root:
+        try:
+            text, cites, contexts, mode, hit, verif = answer(
+                req.query, req.top_k, user.groups, req.mode, user.id)
+        except XRAGError as e:
+            lf.record_error(root, e)
+            log.warning("query failed: %s", e)
+            raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+        except Exception as e:
+            lf.record_error(root, e)
+            log.exception("query failed")
+            raise HTTPException(status_code=502, detail=f"query provider error: {e}") from e
+        lf.update(
+            root,
+            output=lf.answer_output(text, cites, hit),
+            metadata={"mode": mode, "cache_hit": hit, "acl_groups": user.groups,
+                      "citation_count": len(cites),
+                      "supported_ratio": verif.get("supported_ratio")},
+        )
+        return QueryResponse(answer=text, citations=cites, provider=settings.llm_provider,
+                             mode=mode, cache_hit=hit, verification=verif)
 
 
 @app.get("/documents")
