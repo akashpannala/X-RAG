@@ -118,6 +118,17 @@ def get_client() -> Any | None:
         return _client
 
 
+def startup() -> Any | None:
+    """Initialize tracing when the API process starts; disabled is a no-op."""
+    client = get_client()
+    if client is None:
+        _log.info("Langfuse tracing disabled")
+    else:
+        _log.info("Langfuse tracing enabled (environment=%s, base_url=%s)",
+                  settings.langfuse_environment, settings.langfuse_base_url)
+    return client
+
+
 def get_langchain_handler() -> Any | None:
     """Return a LangChain CallbackHandler bound to the configured client."""
     global _handler

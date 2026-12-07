@@ -24,6 +24,21 @@ def test_disabled_without_keys(monkeypatch):
         assert span is None
 
 
+def test_startup_is_noop_without_keys(monkeypatch):
+    _disable(monkeypatch)
+    assert lf.startup() is None
+
+
+def test_startup_initializes_client(monkeypatch):
+    _disable(monkeypatch)
+    monkeypatch.setattr(settings, "langfuse_public_key", "pk-lf-test")
+    monkeypatch.setattr(settings, "langfuse_secret_key", "sk-lf-test")
+    sentinel = object()
+    monkeypatch.setattr("langfuse.Langfuse", lambda **kwargs: sentinel)
+    assert lf.startup() is sentinel
+    lf.reset()
+
+
 def test_content_is_hashed_by_default(monkeypatch):
     _disable(monkeypatch)
     redacted = lf.safe_text("secret query")

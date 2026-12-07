@@ -61,8 +61,11 @@ class IngestResponse(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    yield
-    lf.shutdown()
+    lf.startup()
+    try:
+        yield
+    finally:
+        lf.shutdown()
 
 
 app = FastAPI(title="X-RAG", lifespan=lifespan)

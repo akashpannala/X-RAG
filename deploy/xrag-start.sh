@@ -14,5 +14,15 @@ if ! mountpoint -q /mnt/xrag; then
   exit 1
 fi
 
+for _ in $(seq 1 60); do
+  /usr/bin/docker info >/dev/null 2>&1 && break
+  sleep 2
+done
+
+if ! /usr/bin/docker info >/dev/null 2>&1; then
+  echo "xrag-start: Docker daemon is not ready" >&2
+  exit 1
+fi
+
 cd /home/ubuntu/xrag
-exec /usr/bin/docker compose --env-file deploy.env up -d
+exec /usr/bin/docker compose --env-file deploy.env up -d --wait --wait-timeout 300
