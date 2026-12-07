@@ -115,6 +115,30 @@ def _headers(client, username):
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
+def test_query_trace_uses_username(client, monkeypatch):
+    from contextlib import contextmanager
+
+    from backend import api as api_mod
+
+    captured = {}
+
+    @contextmanager
+    def fake_trace(name, **kwargs):
+        captured.update(kwargs)
+        yield None
+
+    monkeypatch.setattr(api_mod.lf, "trace", fake_trace)
+    monkeypatch.setattr(
+        api_mod, "answer",
+        lambda *args, **kwargs: ("ok", [], [], "quick", False, {}),
+    )
+    headers = _headers(client, "traceuser")
+    r = client.post("/query", json={"query": "hi"}, headers=headers)
+    assert r.status_code == 200
+    assert captured["user_id"] == "traceuser"
+    assert captured["session_id"] == "user-traceuser"
+
+
 def test_documents_conversations_require_auth(client):
     assert client.get("/documents").status_code == 401
     assert client.get("/conversations").status_code == 401

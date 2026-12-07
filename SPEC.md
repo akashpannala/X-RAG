@@ -156,7 +156,7 @@ LANGFUSE_LOG_CONTENT=0
 
 ## 8. Verification Status
 
-- [x] Unit/integration suite — `pytest` (94 tests)
+- [x] Unit/integration suite — `pytest` (95 tests)
 - [x] Browser e2e suite — `node frontend/e2e.mjs`
 - [x] Dev-only answer benchmark — 80% pass (8/10), avg 7.74 s, p95 12.80 s → [`data/evaluation.md`](data/evaluation.md)
 - [x] API-only/no-fallback behavior verified (explicit missing-model/rate-limit/DB errors)

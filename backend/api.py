@@ -118,8 +118,8 @@ def ingest(f: UploadFile, allowed_groups: str = "public", enrich: bool = True,
     groups = [g.strip() for g in allowed_groups.split(",") if g.strip()]
     with lf.trace(
         "xrag-ingest",
-        user_id=str(user.id),
-        session_id=f"user-{user.id}",
+        user_id=user.username,
+        session_id=f"user-{user.username}",
         input={"filename": f.filename, "allowed_groups": groups, "enrich": enrich},
         metadata={"allowed_groups": groups, "enrich": enrich},
         tags=["xrag", "aws-deploy", "ingest"],
@@ -281,8 +281,8 @@ def _ingest(f: UploadFile, groups: list[str], enrich: bool) -> IngestResponse:
 def query(req: QueryRequest, user: User = Depends(current_user)):
     with lf.trace(
         "xrag-query",
-        user_id=str(user.id),
-        session_id=f"user-{user.id}",
+        user_id=user.username,
+        session_id=f"user-{user.username}",
         input=lf.query_input(req.query),
         metadata={"mode": req.mode, "top_k": req.top_k, "acl_groups": user.groups},
         tags=["xrag", "aws-deploy", "query"],
